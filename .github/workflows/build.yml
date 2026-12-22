@@ -1,0 +1,105 @@
+# Builds pgvector from source for the embedded PostgreSQL of the DAC demo platform, tests every
+# build in the real embedded-postgres binaries, and on a v* tag publishes a release whose
+# archives carry GitHub build provenance (verify with `gh attestation verify`).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            runner: macos-15
+          - platform: darwin-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Debian 12 (glibc 2.36), so the library loads on older Linux too.
+      - name: Build (Linux)
+        if: startsWith(matrix.platform, 'linux-')
+        run: docker run --rm -v "$PWD:/w" -w /w debian:12 ./build.sh ${{ matrix.platform }}
+
+      - name: Build (macOS)
+        if: startsWith(matrix.platform, 'darwin-')
+        run: ./build.sh ${{ matrix.platform }}
+
+      - name: Get embedded-postgres
+        run: ./prepare-embedded.sh ${{ matrix.platform }}
+
+      # PostgreSQL refuses root, so the Linux test runs as an ordinary user in Debian 12.
+      - name: Test (Linux)
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w debian:12 sh -ec '
+            apt-get update -qq >/dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq binutils >/dev/null
+            useradd -m tester
+            chown -R tester /w/embedded
+            setpriv --reuid=tester --regid=tester --init-groups env HOME=/home/tester ./test.sh ${{ matrix.platform }}
+          '
+
+      - name: Test (macOS)
+        if: startsWith(matrix.platform, 'darwin-')
+        run: ./test.sh ${{ matrix.platform }}
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS
+          gh release create "$TAG" ./*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "pgvector built from source for embedded PostgreSQL. Each archive has build provenance: gh attestation verify <archive> --repo $GITHUB_REPOSITORY"
